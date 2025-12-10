@@ -168,6 +168,22 @@ class QueryParam:
     containing citation information for the retrieved content.
     """
 
+    # Subgraph triple retrieval (experimental)
+    enable_subgraph_retriever: bool = False
+    """Enable heuristic subgraph triple retriever for KG context."""
+
+    subgraph_hops: int = 2
+    """Number of hops for subgraph BFS expansion."""
+
+    subgraph_top_k: int = 80
+    """Number of top scored triples to keep."""
+
+    subgraph_alpha: float = 0.7
+    """Weight for semantic similarity in triple scoring."""
+
+    subgraph_beta: float = 0.3
+    """Weight for structural distance in triple scoring."""
+
 
 @dataclass
 class StorageNameSpace(ABC):

@@ -66,6 +66,8 @@ from lightrag.constants import (
     DEFAULT_ENTITY_NAME_MAX_LENGTH,
 )
 from lightrag.kg.shared_storage import get_storage_keyed_lock
+from lightrag.retrievers.subgraph_triple_retriever import retrieve_subgraph_triples
+from lightrag.scorers.heuristic_triple_scorer import ScoredTriple
 import time
 from dotenv import load_dotenv
 
@@ -3095,6 +3097,7 @@ async def kg_query(
         text_chunks_db,
         query_param,
         chunks_vdb,
+        hashing_kv,
     )
 
     if context_result is None:
@@ -3359,6 +3362,63 @@ async def extract_keywords_only(
             )
 
     return hl_keywords, ll_keywords
+
+
+async def extract_query_entities_only(
+    text: str,
+    param: QueryParam,
+    global_config: dict[str, str],
+    hashing_kv: BaseKVStorage | None = None,
+) -> list[str]:
+    """Extract entities from query text using the LLM pipeline (single-turn)."""
+    if not text:
+        return []
+
+    tuple_delimiter = PROMPTS["DEFAULT_TUPLE_DELIMITER"]
+    completion_delimiter = PROMPTS["DEFAULT_COMPLETION_DELIMITER"]
+    language = global_config["addon_params"].get("language", DEFAULT_SUMMARY_LANGUAGE)
+    entity_types = global_config["addon_params"].get(
+        "entity_types", DEFAULT_ENTITY_TYPES
+    )
+    examples = "\n".join(PROMPTS["entity_extraction_examples"])
+    context_base = dict(
+        tuple_delimiter=tuple_delimiter,
+        completion_delimiter=completion_delimiter,
+        entity_types=",".join(entity_types),
+        examples=examples,
+        language=language,
+        input_text=text,
+    )
+
+    system_prompt = PROMPTS["entity_extraction_system_prompt"].format(**context_base)
+    user_prompt = PROMPTS["entity_extraction_user_prompt"].format(**context_base)
+
+    use_model_func = param.model_func or global_config["llm_model_func"]
+
+    try:
+        final_result, timestamp = await use_llm_func_with_cache(
+            user_prompt,
+            use_model_func,
+            system_prompt=system_prompt,
+            llm_response_cache=hashing_kv,
+            cache_type="query_entities",
+            chunk_id="query",
+        )
+    except Exception as e:
+        logger.error(f"[query_entities] LLM extraction failed: {e}")
+        return []
+
+    maybe_nodes, _ = await _process_extraction_result(
+        final_result,
+        "query",
+        timestamp,
+        file_path="query",
+        tuple_delimiter=tuple_delimiter,
+        completion_delimiter=completion_delimiter,
+    )
+    entities = list(maybe_nodes.keys())
+    logger.info(f"[query_entities] Extracted entities from query: {entities}")
+    return entities
 
 
 async def _get_vector_context(
@@ -4042,6 +4102,158 @@ async def _build_context_str(
     return result, final_data
 
 
+# Helper functions for subgraph triple retriever
+
+
+async def _align_topics_to_kg(
+    raw_entities: list[str],
+    knowledge_graph_inst: BaseGraphStorage,
+    entities_vdb: BaseVectorStorage,
+) -> list[dict[str, str]]:
+    """Align extracted entity strings to KG nodes using relaxed matching and vector fallback."""
+    aligned = []
+    seen = set()
+    for ent in raw_entities:
+        candidate = None
+        method = ""
+
+        if await knowledge_graph_inst.has_node(ent):
+            candidate = ent
+            method = "exact"
+        else:
+            search_results = await knowledge_graph_inst.search_labels(ent, limit=10)
+            ent_l = ent.lower()
+            for label in search_results:
+                label_l = label.lower()
+                if label_l == ent_l or ent_l in label_l or label_l in ent_l:
+                    candidate = label
+                    method = "fuzzy"
+                    break
+
+        if candidate is None and entities_vdb is not None:
+            try:
+                vdb_results = await entities_vdb.query(ent, top_k=5)
+                best = None
+                best_score = 0.0
+                for res in vdb_results or []:
+                    # NanoVectorDB returns similarity in "__metrics__" which is exposed as
+                    # "distance" by the wrapper; other backends may use score/similarity/cosine.
+                    score = (
+                        res.get("score")
+                        or res.get("similarity")
+                        or res.get("cosine")
+                        or res.get("distance")  # NanoVectorDB wrapper field (actually similarity)
+                        or res.get("__metrics__")  # Raw NanoVectorDB field
+                        or 0.0
+                    )
+                    if score is None:
+                        score = 0.0
+                    if score > best_score:
+                        best_score = score
+                        best = res
+                if best and best_score >= 0.7:
+                    ent_name = best.get("entity_name") or best.get("id")
+                    if ent_name:
+                        candidate = ent_name
+                        method = f"vector:{best_score:.3f}"
+            except Exception as e:
+                logger.warning(f"[subgraph] Vector alignment failed for '{ent}': {e}")
+
+        if candidate and candidate not in seen:
+            aligned.append({"topic": candidate, "source": ent, "method": method})
+            seen.add(candidate)
+    return aligned
+
+
+def _format_scored_triples_for_prompt(scored_triples: list[ScoredTriple]) -> str:
+    lines = ["[KG Triples]"]
+    for idx, st in enumerate(scored_triples, start=1):
+        relation = st.triple.r if st.triple.r else "relation"
+        lines.append(
+            f"{idx}) ({st.triple.h}, {relation}, {st.triple.t}) "
+            f"score={st.score:.4f} sem={st.score_sem:.4f} struct={st.score_struct:.4f} "
+            f"d_h={st.meta.get('d_h')} d_t={st.meta.get('d_t')}"
+        )
+    return "\n".join(lines)
+
+
+def _build_triples_raw_data(
+    scored_triples: list[ScoredTriple], aligned_topics: list[dict[str, str]]
+) -> dict[str, Any]:
+    triples_data = []
+    for st in scored_triples:
+        triples_data.append(
+            {
+                "h": st.triple.h,
+                "r": st.triple.r,
+                "t": st.triple.t,
+                "score": st.score,
+                "score_sem": st.score_sem,
+                "score_struct": st.score_struct,
+                "meta": st.meta,
+            }
+        )
+    return {
+        "data": {"triples": triples_data},
+        "metadata": {
+            "retriever": "subgraph",
+            "topics": aligned_topics,
+            "triples_count": len(triples_data),
+        },
+        "status": "success",
+    }
+
+
+async def _build_subgraph_query_context(
+    query: str,
+    knowledge_graph_inst: BaseGraphStorage,
+    entities_vdb: BaseVectorStorage,
+    text_chunks_db: BaseKVStorage,
+    query_param: QueryParam,
+    hashing_kv: BaseKVStorage | None = None,
+) -> QueryContextResult | None:
+    raw_entities = await extract_query_entities_only(
+        query, query_param, text_chunks_db.global_config, hashing_kv
+    )
+    aligned_topics = await _align_topics_to_kg(
+        raw_entities, knowledge_graph_inst, entities_vdb
+    )
+
+    topics = [item["topic"] for item in aligned_topics]
+    logger.info(f"[subgraph] Topics aligned: {aligned_topics}")
+
+    if not topics:
+        logger.warning("[subgraph] No topics aligned, skip subgraph retriever")
+        return None
+
+    embedding_func = text_chunks_db.embedding_func or knowledge_graph_inst.embedding_func
+    if embedding_func is None:
+        logger.error("[subgraph] Missing embedding function for triple scoring")
+        return None
+
+    scored_triples = await retrieve_subgraph_triples(
+        query=query,
+        topics=topics,
+        knowledge_graph_inst=knowledge_graph_inst,
+        hops=query_param.subgraph_hops,
+        top_k=query_param.subgraph_top_k,
+        alpha=query_param.subgraph_alpha,
+        beta=query_param.subgraph_beta,
+        embedding_func=embedding_func,
+    )
+
+    if not scored_triples:
+        logger.warning("[subgraph] No triples scored; falling back to default flow")
+        return None
+
+    context_str = _format_scored_triples_for_prompt(scored_triples)
+    logger.info(f"[subgraph] Context ready with {len(scored_triples)} triples")
+    logger.debug(f"[subgraph] Context detail:\n{context_str}")
+
+    raw_data = _build_triples_raw_data(scored_triples, aligned_topics)
+    return QueryContextResult(context=context_str, raw_data=raw_data)
+
+
 # Now let's update the old _build_query_context to use the new architecture
 async def _build_query_context(
     query: str,
@@ -4053,6 +4265,7 @@ async def _build_query_context(
     text_chunks_db: BaseKVStorage,
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
+    hashing_kv: BaseKVStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -4064,6 +4277,20 @@ async def _build_query_context(
     if not query:
         logger.warning("Query is empty, skipping context building")
         return None
+
+    if getattr(query_param, "enable_subgraph_retriever", False):
+        logger.info("[subgraph] Enabled; running subgraph triple retriever")
+        subgraph_result = await _build_subgraph_query_context(
+            query,
+            knowledge_graph_inst,
+            entities_vdb,
+            text_chunks_db,
+            query_param,
+            hashing_kv,
+        )
+        if subgraph_result is not None:
+            return subgraph_result
+        logger.info("[subgraph] Falling back to default retrieval pipeline")
 
     # Stage 1: Pure search
     search_result = await _perform_kg_search(
