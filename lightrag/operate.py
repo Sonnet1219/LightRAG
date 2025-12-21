@@ -3986,6 +3986,20 @@ async def _build_context_str(
     logger.info(
         f"Final context: {len(entities_context)} entities, {len(relations_context)} relations, {len(chunks_context)} chunks"
     )
+    if entities_context or relations_context:
+        entity_names = [e.get("entity") for e in entities_context]
+        relation_pairs = [
+            f"{r.get('entity1')}--{r.get('entity2')}" for r in relations_context
+        ]
+        logger.info(f"Entities: {entity_names} | Relations: {relation_pairs}")
+    if truncated_chunks:
+        chunk_detail = []
+        for chunk in truncated_chunks:
+            ref_id = chunk.get("reference_id")
+            file_path = chunk.get("file_path", "unknown_source")
+            chunk_id = chunk.get("chunk_id") or chunk.get("id")
+            chunk_detail.append(f"[{ref_id}] {file_path} ({chunk_id})")
+        logger.info(f"Chunks detail: {'; '.join(chunk_detail)}")
 
     # not necessary to use LLM to generate a response
     if not entities_context and not relations_context and not chunks_context:
